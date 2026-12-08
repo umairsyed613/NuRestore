@@ -19,7 +19,7 @@ from datetime import datetime
 # Single source of truth for the app version. pyproject.toml reads this
 # (dynamic version), the window title shows it, and scripts/install_cli.ps1
 # compares it with the installed version.
-__version__ = "1.1.0"
+__version__ = "1.2.1"
 
 ctk.set_appearance_mode("System")
 ctk.set_default_color_theme("green")
@@ -1103,6 +1103,159 @@ class PackageList(ctk.CTkScrollableFrame):
             self._on_mark_changed("", False)
 
 
+class VersionPicker(ctk.CTkButton):
+    """Drop-in replacement for CTkOptionMenu with a height-capped popup.
+
+    CTkOptionMenu uses a native tk.Menu, which grows to fit every entry (a
+    package can have hundreds of versions) and cannot be limited. This shows
+    at most ``visible_rows`` rows and scrolls the rest. It mirrors the small
+    part of the OptionMenu API the app uses: ``set``, ``get``, ``cget("values")``
+    and ``configure(values=..., command=...)``.
+    """
+
+    ROW_HEIGHT = 28
+
+    def __init__(self, parent, *, values=None, command=None,
+                 visible_rows: int = 5, **kw):
+        kw.setdefault("anchor", "w")
+        super().__init__(parent, text="—", command=self._toggle, **kw)
+        self._values: list[str] = list(values or [])
+        self._choice_command = command
+        self._visible_rows = visible_rows
+        self._value = "—"
+        self._popup: tk.Toplevel | None = None
+        self._outside_click_id: str | None = None
+
+    # ── OptionMenu-compatible API ────────────────────────────────────────────
+
+    def set(self, value: str):
+        self._value = value
+        super().configure(text=f"{value}  ▾")
+
+    def get(self) -> str:
+        return self._value
+
+    def cget(self, attribute_name: str):
+        if attribute_name == "values":
+            return self._values
+        return super().cget(attribute_name)
+
+    def configure(self, require_redraw=False, **kw):
+        if "values" in kw:
+            self._values = list(kw.pop("values"))
+        if "command" in kw:
+            self._choice_command = kw.pop("command")
+        if kw:
+            super().configure(require_redraw=require_redraw, **kw)
+
+    # ── Popup ────────────────────────────────────────────────────────────────
+
+    def _toggle(self):
+        if self._popup is not None:
+            self._close()
+        else:
+            self._open()
+
+    def _open(self):
+        if not self._values or self._values == ["—"]:
+            return
+        top = tk.Toplevel(self)
+        # Hidden until it is fully built and positioned. A Toplevel is mapped at
+        # the screen's top-left as soon as the event loop runs, so showing it
+        # early makes it flash in the corner before jumping under the picker.
+        top.withdraw()
+        top.overrideredirect(True)
+        top.attributes("-topmost", True)
+        self._popup = top
+
+        rows = min(self._visible_rows, len(self._values))
+        width = max(self.winfo_width(), 120)
+        light = ctk.get_appearance_mode() == "Light"
+        idx = 0 if light else 1  # CTk colour tuples are (light, dark)
+
+        # A native Listbox instead of one CTkButton per version: a package can
+        # have hundreds of versions and building that many CTk widgets froze the
+        # UI for 1-2 s on every open. A Listbox is instant and scrolls natively.
+        shell = ctk.CTkFrame(top, corner_radius=6, border_width=1,
+                             border_color=("gray60", "gray40"))
+        shell.pack(fill="both", expand=True)
+        listbox = tk.Listbox(
+            shell, height=rows, width=1, activestyle="none",
+            exportselection=False, highlightthickness=0, bd=0,
+            bg=("gray95", "gray17")[idx], fg=("gray10", "gray90")[idx],
+            selectbackground=("#0F6CBD", "#1f538d")[idx],
+            selectforeground="white", font=ctk.CTkFont())
+        for v in self._values:
+            listbox.insert("end", f"  {v}")
+        scrollbar = ctk.CTkScrollbar(shell, command=listbox.yview, width=14, height=1)
+        listbox.configure(yscrollcommand=scrollbar.set)
+        # Only show the scrollbar when there is something to scroll.
+        if len(self._values) > rows:
+            scrollbar.pack(side="right", fill="y", padx=(0, 2), pady=3)
+        listbox.pack(side="left", fill="both", expand=True, padx=(3, 0), pady=3)
+
+        # Highlight the row under the pointer like a menu; click picks it.
+        def hover(event):
+            i = listbox.nearest(event.y)
+            listbox.selection_clear(0, "end")
+            listbox.selection_set(i)
+        listbox.bind("<Motion>", hover)
+        listbox.bind("<ButtonRelease-1>",
+                     lambda e: self._choose(self._values[listbox.nearest(e.y)]))
+
+        # Open scrolled to the current choice rather than always at the top.
+        if self._value in self._values:
+            cur = self._values.index(self._value)
+            listbox.selection_set(cur)
+            listbox.see(cur)
+
+        top.update_idletasks()
+        x = self.winfo_rootx()
+        y = self.winfo_rooty() + self.winfo_height() + 2
+        top.geometry(f"{width}x{top.winfo_reqheight()}+{x}+{y}")
+        top.deiconify()
+
+        # Close on any click outside the popup, and on Escape.
+        top.bind("<Escape>", lambda _e: self._close())
+        self._outside_click_id = self.winfo_toplevel().bind(
+            "<Button-1>", self._on_root_click, add="+")
+
+    @staticmethod
+    def _is_within(widget, container) -> bool:
+        """True if ``widget`` is ``container`` or one of its descendants."""
+        path, base = str(widget), str(container)
+        return path == base or path.startswith(base + ".")
+
+    def _on_root_click(self, event):
+        if self._popup is None:
+            return
+        # A click on the picker must not close the popup here: CTkButton's real
+        # click target is an inner canvas/label (a descendant, not ``self``).
+        # Closing on press would let the release re-run ``_toggle`` and reopen
+        # the popup, so the picker could never be closed by clicking it.
+        if (self._is_within(event.widget, self)
+                or self._is_within(event.widget, self._popup)):
+            return
+        self._close()
+
+    def _choose(self, value: str):
+        self._close()
+        self.set(value)
+        if self._choice_command:
+            self._choice_command(value)
+
+    def _close(self):
+        if self._outside_click_id is not None:
+            try:
+                self.winfo_toplevel().unbind("<Button-1>", self._outside_click_id)
+            except tk.TclError:
+                pass
+            self._outside_click_id = None
+        if self._popup is not None:
+            self._popup.destroy()
+            self._popup = None
+
+
 # ── Copyable Error Dialog ─────────────────────────────────────────────────────
 
 class CopyableErrorDialog(ctk.CTkToplevel):
@@ -1593,8 +1746,7 @@ class NuGetManagerApp:
         act.grid_columnconfigure(2, weight=0)
 
         ctk.CTkLabel(act, text="Version:").grid(row=0, column=0, sticky="w", padx=(0, 6))
-        ver_combo = ctk.CTkOptionMenu(act, values=["—"],
-                                      dynamic_resizing=False, width=160)
+        ver_combo = VersionPicker(act, values=["—"], width=160)
         ver_combo.grid(row=0, column=1, sticky="ew", padx=(0, 8))
 
         btn_text, btn_kwargs = {
@@ -2316,10 +2468,18 @@ class NuGetManagerApp:
         upd = next((u for u in self.updates_data if u["id"] == pkg_id), None)
         if not upd or version not in upd["versions"]:
             return
-        self.update_target_versions[pkg_id] = version
-        self.updates_list.set_badge(
-            pkg_id,
-            self._update_badge(upd, len(self._get_projects()), self._is_solution()))
+        # When the package being edited is ticked, the pick applies to every
+        # ticked package so a whole batch can be moved to one version at once.
+        # Packages that don't offer that version keep their current target.
+        marked = self.updates_list.get_marked_ids()
+        targets = marked if pkg_id in marked else {pkg_id}
+        project_count = len(self._get_projects())
+        solution_mode = self._is_solution()
+        for u in self.updates_data:
+            if u["id"] in targets and version in u["versions"]:
+                self.update_target_versions[u["id"]] = version
+                self.updates_list.set_badge(
+                    u["id"], self._update_badge(u, project_count, solution_mode))
 
     def _collect_update_tasks(self, updates: list[dict]) -> list[tuple[str, str, str]]:
         tasks: list[tuple[str, str, str]] = []

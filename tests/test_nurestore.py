@@ -181,6 +181,41 @@ class UpdateSelectionTests(unittest.TestCase):
         self.assertEqual(versions["Microsoft.EntityFrameworkCore"], "11.0.0")
         self.assertEqual(versions["Microsoft.Extensions.Http"], "10.0.15")
 
+    def _app_with_marks(self, marked: set):
+        self.app.updates_data = [self.upd_ef, self.upd_http]
+        self.app._get_projects = lambda: ["a", "b"]
+        self.app._is_solution = lambda: False
+        badges = {}
+        self.app.updates_list = SimpleNamespace(
+            get_marked_ids=lambda: marked,
+            set_badge=lambda pid, text: badges.__setitem__(pid, text))
+        return badges
+
+    def test_pick_on_ticked_package_applies_to_all_ticked(self):
+        upd_other = {"id": "Other.Pkg", "installed": "1.0.0", "latest": "11.0.0",
+                     "versions": ["11.0.0"], "in_projects": ["C:/r/A/A.csproj"]}
+        self.app.updates_data = [self.upd_ef, self.upd_http, upd_other]
+        self.app._get_projects = lambda: ["a", "b"]
+        self.app._is_solution = lambda: False
+        marked = {self.upd_ef["id"], self.upd_http["id"], "Other.Pkg"}
+        badges = {}
+        self.app.updates_list = SimpleNamespace(
+            get_marked_ids=lambda: marked,
+            set_badge=lambda pid, text: badges.__setitem__(pid, text))
+        self.app._on_target_version_chosen(self.upd_ef["id"], "10.0.15")
+        # Both packages offering 10.0.15 move; the one without it is untouched.
+        self.assertEqual(self.app.update_target_versions,
+                         {self.upd_ef["id"]: "10.0.15",
+                          self.upd_http["id"]: "10.0.15"})
+        self.assertEqual(set(badges), {self.upd_ef["id"], self.upd_http["id"]})
+
+    def test_pick_on_unticked_package_only_changes_that_package(self):
+        badges = self._app_with_marks({self.upd_http["id"]})
+        self.app._on_target_version_chosen(self.upd_ef["id"], "10.0.15")
+        self.assertEqual(self.app.update_target_versions,
+                         {self.upd_ef["id"]: "10.0.15"})
+        self.assertEqual(set(badges), {self.upd_ef["id"]})
+
     def test_badge_reflects_picked_version(self):
         self.app.update_target_versions = {"Microsoft.Extensions.Http": "10.0.15"}
         self.assertEqual(self.app._update_badge(self.upd_http, 1, False), "→ 10.0.15")
